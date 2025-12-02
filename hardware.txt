@@ -1,0 +1,372 @@
+// File: esp32/esp32_cam_upload.ino
+/*
+  ESP32-CAM OV3660 Image Capture & Upload
+  Hardware: AI-THINKER ESP32-CAM with OV3660 sensor
+  Programmer: ESP32-CAM MB
+  
+  Wiring for upload:
+  - Connect IO0 to GND
+  - Press RST button
+  - Upload sketch
+  - Disconnect IO0 from GND
+  - Press RST to run
+  
+  Serial monitor: 115200 baud
+*/
+
+// ========== CONFIGURATION ==========
+// Choose mode (uncomment ONE):
+//#define MODE_HTTP_POST    // Capture and POST to server
+#define MODE_MJPEG_STREAM   // Serve MJPEG stream
+
+// Wi-Fi credentials
+const char* ssid = "YOUR_WIFI_SSID";
+const char* password = "YOUR_WIFI_PASSWORD";
+
+// Server configuration (for HTTP POST mode)
+const char* serverAddress = "http://192.168.1.100:3000";
+const char* uploadEndpoint = "/upload-image";
+
+// Camera settings
+#define FRAMESIZE_OPTION FRAMESIZE_VGA  // Options: FRAMESIZE_QVGA, FRAMESIZE_VGA, FRAMESIZE_SVGA
+#define JPEG_QUALITY 10                 // 0-63, lower = better quality but larger
+#define BRIGHTNESS 0                    // -2 to 2
+#define CONTRAST 0                      // -2 to 2
+#define SATURATION 0                    // -2 to 2
+
+// Timing (for HTTP POST mode)
+#define CAPTURE_INTERVAL 5000           // ms between captures
+#define RETRY_DELAY 2000                // ms between retries
+#define MAX_RETRIES 3                   // Max upload retries
+
+// MJPEG stream settings
+#define MJPEG_PORT 81                   // Port for MJPEG stream
+#define MJPEG_FRAME_DELAY 100           // ms between frames in stream
+// ====================================
+
+#include "esp_camera.h"
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <WebServer.h>
+
+// Camera pin configuration for AI-THINKER ESP32-CAM
+#define PWDN_GPIO_NUM    32
+#define RESET_GPIO_NUM   -1
+#define XCLK_GPIO_NUM     0
+#define SIOD_GPIO_NUM    26
+#define SIOC_GPIO_NUM    27
+#define Y9_GPIO_NUM      35
+#define Y8_GPIO_NUM      34
+#define Y7_GPIO_NUM      39
+#define Y6_GPIO_NUM      36
+#define Y5_GPIO_NUM      21
+#define Y4_GPIO_NUM      19
+#define Y3_GPIO_NUM      18
+#define Y2_GPIO_NUM       5
+#define VSYNC_GPIO_NUM   25
+#define HREF_GPIO_NUM    23
+#define PCLK_GPIO_NUM    22
+
+#ifdef MODE_MJPEG_STREAM
+WebServer server(MJPEG_PORT);
+#endif
+
+bool hasPSRAM = false;
+unsigned long lastCaptureTime = 0;
+int frameCount = 0;
+
+void setup() {
+  Serial.begin(115200);
+  Serial.setDebugOutput(true);
+  Serial.println("\n\n=== ESP32-CAM OV3660 Initialization ===");
+  
+  // Check PSRAM
+  hasPSRAM = psramFound();
+  Serial.printf("PSRAM: %s\n", hasPSRAM ? "Yes" : "No");
+  
+  // Initialize camera
+  if (!initCamera()) {
+    Serial.println("Camera initialization failed!");
+    while (1) delay(1000);
+  }
+  
+  // Connect to Wi-Fi
+  connectToWiFi();
+  
+  // Initialize selected mode
+  #ifdef MODE_HTTP_POST
+    Serial.println("Mode: HTTP POST");
+  #elif defined(MODE_MJPEG_STREAM)
+    Serial.println("Mode: MJPEG Stream");
+    setupMJPEGStream();
+  #else
+    Serial.println("Error: No mode selected!");
+    while (1) delay(1000);
+  #endif
+  
+  Serial.println("System ready!");
+}
+
+void loop() {
+  #ifdef MODE_HTTP_POST
+    handleHTTPPostMode();
+  #elif defined(MODE_MJPEG_STREAM)
+    server.handleClient();
+  #endif
+}
+
+bool initCamera() {
+  camera_config_t config;
+  
+  // OV3660 requires specific configuration
+  config.ledc_channel = LEDC_CHANNEL_0;
+  config.ledc_timer = LEDC_TIMER_0;
+  config.pin_d0 = Y2_GPIO_NUM;
+  config.pin_d1 = Y3_GPIO_NUM;
+  config.pin_d2 = Y4_GPIO_NUM;
+  config.pin_d3 = Y5_GPIO_NUM;
+  config.pin_d4 = Y6_GPIO_NUM;
+  config.pin_d5 = Y7_GPIO_NUM;
+  config.pin_d6 = Y8_GPIO_NUM;
+  config.pin_d7 = Y9_GPIO_NUM;
+  config.pin_xclk = XCLK_GPIO_NUM;
+  config.pin_pclk = PCLK_GPIO_NUM;
+  config.pin_vsync = VSYNC_GPIO_NUM;
+  config.pin_href = HREF_GPIO_NUM;
+  config.pin_sscb_sda = SIOD_GPIO_NUM;
+  config.pin_sscb_scl = SIOC_GPIO_NUM;
+  config.pin_pwdn = PWDN_GPIO_NUM;
+  config.pin_reset = RESET_GPIO_NUM;
+  config.xclk_freq_hz = 20000000;  // OV3660 works well with 20MHz
+  
+  // OV3660 specific: JPEG format
+  config.pixel_format = PIXFORMAT_JPEG;
+  
+  // Frame size based on PSRAM availability
+  if (hasPSRAM) {
+    config.frame_size = FRAMESIZE_OPTION;
+    config.jpeg_quality = JPEG_QUALITY;
+    config.fb_count = 2;  // Two frame buffers for better performance
+    config.grab_mode = CAMERA_GRAB_LATEST;
+    
+    // Adjust buffer size for OV3660 (larger images)
+    if (FRAMESIZE_OPTION == FRAMESIZE_SVGA) {
+      config.fb_location = CAMERA_FB_IN_PSRAM;
+    }
+  } else {
+    // No PSRAM - use smaller frames
+    Serial.println("No PSRAM - using smaller frame size");
+    config.frame_size = FRAMESIZE_QVGA;
+    config.jpeg_quality = 12;
+    config.fb_count = 1;
+  }
+  
+  // Initialize camera
+  esp_err_t err = esp_camera_init(&config);
+  if (err != ESP_OK) {
+    Serial.printf("Camera init failed with error 0x%x\n", err);
+    
+    // Fallback for OV3660: Try with lower resolution
+    if (!hasPSRAM) {
+      config.frame_size = FRAMESIZE_QQVGA;
+      err = esp_camera_init(&config);
+      if (err != ESP_OK) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  
+  // Apply sensor settings
+  sensor_t *s = esp_camera_sensor_get();
+  
+  // OV3660 specific settings
+  s->set_brightness(s, BRIGHTNESS);
+  s->set_contrast(s, CONTRAST);
+  s->set_saturation(s, SATURATION);
+  s->set_special_effect(s, 0);  // 0 = No effect
+  s->set_whitebal(s, 1);        // 1 = Auto white balance
+  s->set_awb_gain(s, 1);        // 1 = Auto gain
+  s->set_wb_mode(s, 0);         // 0 = Auto
+  s->set_exposure_ctrl(s, 1);   // 1 = Auto exposure
+  s->set_aec2(s, 0);            // 0 = AEC disabled
+  s->set_ae_level(s, 0);
+  s->set_aec_value(s, 300);
+  s->set_gain_ctrl(s, 1);       // 1 = Auto gain control
+  s->set_agc_gain(s, 0);
+  s->set_gainceiling(s, (gainceiling_t)0);
+  s->set_bpc(s, 0);             // 0 = Black pixel correction disabled
+  s->set_wpc(s, 1);             // 1 = White pixel correction enabled
+  s->set_raw_gma(s, 1);         // 1 = Gamma correction enabled
+  s->set_lenc(s, 1);            // 1 = Lens correction enabled
+  s->set_hmirror(s, 0);         // 0 = No horizontal mirror
+  s->set_vflip(s, 0);           // 0 = No vertical flip
+  s->set_dcw(s, 1);             // 1 = Downsize enable
+  s->set_colorbar(s, 0);        // 0 = Color bar disabled
+  
+  Serial.println("Camera initialized successfully");
+  return true;
+}
+
+void connectToWiFi() {
+  Serial.printf("Connecting to %s", ssid);
+  WiFi.begin(ssid, password);
+  
+  int attempts = 0;
+  while (WiFi.status() != WL_CONNECTED && attempts < 20) {
+    delay(500);
+    Serial.print(".");
+    attempts++;
+  }
+  
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nWi-Fi connected!");
+    Serial.print("IP address: ");
+    Serial.println(WiFi.localIP());
+    Serial.print("Signal strength: ");
+    Serial.print(WiFi.RSSI());
+    Serial.println(" dBm");
+  } else {
+    Serial.println("\nWi-Fi connection failed!");
+    ESP.restart();
+  }
+}
+
+#ifdef MODE_HTTP_POST
+void handleHTTPPostMode() {
+  unsigned long currentTime = millis();
+  
+  if (currentTime - lastCaptureTime >= CAPTURE_INTERVAL) {
+    lastCaptureTime = currentTime;
+    frameCount++;
+    
+    Serial.printf("\n[Frame #%d] Capturing... ", frameCount);
+    
+    // Capture frame
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (!fb) {
+      Serial.println("Camera capture failed");
+      return;
+    }
+    
+    Serial.printf("OK (%d bytes)\n", fb->len);
+    
+    // Send to server
+    bool success = sendImageToServer(fb->buf, fb->len);
+    
+    // Return frame buffer
+    esp_camera_fb_return(fb);
+    
+    if (success) {
+      Serial.println("Upload successful");
+    } else {
+      Serial.println("Upload failed");
+    }
+  }
+}
+
+bool sendImageToServer(const uint8_t* buffer, size_t length) {
+  HTTPClient http;
+  char fullUrl[200];
+  snprintf(fullUrl, sizeof(fullUrl), "%s%s", serverAddress, uploadEndpoint);
+  
+  http.begin(fullUrl);
+  http.addHeader("Content-Type", "image/jpeg");
+  http.addHeader("X-Device-ID", "ESP32-CAM");
+  
+  int retries = 0;
+  while (retries < MAX_RETRIES) {
+    int httpCode = http.POST(buffer, length);
+    
+    if (httpCode == HTTP_CODE_OK || httpCode == HTTP_CODE_CREATED) {
+      String response = http.getString();
+      Serial.printf("Server response: %s\n", response.c_str());
+      http.end();
+      return true;
+    } else if (httpCode == HTTP_CODE_REQUEST_ENTITY_TOO_LARGE) {
+      Serial.println("Error: Image too large (413). Reduce JPEG quality or frame size.");
+      http.end();
+      return false;
+    } else {
+      Serial.printf("HTTP POST failed, code: %d, retry %d/%d\n", 
+                   httpCode, retries + 1, MAX_RETRIES);
+      retries++;
+      delay(RETRY_DELAY);
+    }
+  }
+  
+  http.end();
+  return false;
+}
+#endif
+
+#ifdef MODE_MJPEG_STREAM
+void setupMJPEGStream() {
+  // MJPEG stream endpoint
+  server.on("/stream", HTTP_GET, handleMJPGStream);
+  
+  // Status endpoint
+  server.on("/status", HTTP_GET, []() {
+    String json = "{";
+    json += "\"status\":\"online\",";
+    json += "\"frames\":" + String(frameCount) + ",";
+    json += "\"psram\":" + String(hasPSRAM ? "true" : "false") + ",";
+    json += "\"resolution\":\"" + getFrameSizeName() + "\",";
+    json += "\"ip\":\"" + WiFi.localIP().toString() + "\"";
+    json += "}";
+    server.send(200, "application/json", json);
+  });
+  
+  server.begin();
+  Serial.printf("MJPEG stream server started on port %d\n", MJPEG_PORT);
+  Serial.printf("Stream URL: http://%s:%d/stream\n", 
+                WiFi.localIP().toString().c_str(), MJPEG_PORT);
+}
+
+void handleMJPGStream() {
+  Serial.println("New MJPEG stream client connected");
+  
+  WiFiClient client = server.client();
+  String response = "HTTP/1.1 200 OK\r\n";
+  response += "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n";
+  client.print(response);
+  
+  while (client.connected()) {
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (!fb) {
+      Serial.println("Camera capture failed in stream");
+      delay(100);
+      continue;
+    }
+    
+    frameCount++;
+    
+    // Send boundary and headers
+    client.print("--frame\r\n");
+    client.print("Content-Type: image/jpeg\r\n");
+    client.printf("Content-Length: %d\r\n\r\n", fb->len);
+    
+    // Send image data
+    client.write(fb->buf, fb->len);
+    client.print("\r\n");
+    
+    esp_camera_fb_return(fb);
+    
+    // Small delay between frames
+    delay(MJPEG_FRAME_DELAY);
+  }
+  
+  Serial.println("Client disconnected");
+}
+
+String getFrameSizeName() {
+  switch (FRAMESIZE_OPTION) {
+    case FRAMESIZE_QQVGA: return "QQVGA (160x120)";
+    case FRAMESIZE_QVGA: return "QVGA (320x240)";
+    case FRAMESIZE_VGA: return "VGA (640x480)";
+    case FRAMESIZE_SVGA: return "SVGA (800x600)";
+    default: return "Unknown";
+  }
+}
+#endif

@@ -1,0 +1,108 @@
+<!-- File: node-backend/public/index.html -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ESP32-CAM OV3660 Live Stream</title>
+    <link rel="stylesheet" href="styles.css">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1><i class="fas fa-camera"></i> ESP32-CAM OV3660 Live Stream</h1>
+            <div class="subtitle">Real-time image streaming from ESP32-CAM</div>
+        </header>
+
+        <main>
+            <div class="status-panel">
+                <div class="status-item">
+                    <span class="status-label">Connection:</span>
+                    <span id="connection-status" class="status-offline">
+                        <i class="fas fa-circle"></i> Disconnected
+                    </span>
+                </div>
+                <div class="status-item">
+                    <span class="status-label">Last Update:</span>
+                    <span id="last-update">Never</span>
+                </div>
+                <div class="status-item">
+                    <span class="status-label">Frame Count:</span>
+                    <span id="frame-count">0</span>
+                </div>
+                <div class="status-item">
+                    <span class="status-label">Mode:</span>
+                    <select id="view-mode">
+                        <option value="realtime">Real-time (WebSocket)</option>
+                        <option value="polling">Polling (3s interval)</option>
+                    </select>
+                </div>
+            </div>
+
+            <div class="image-container">
+                <div class="image-wrapper">
+                    <img id="live-image" src="" alt="Live camera feed">
+                    <div id="image-placeholder">
+                        <i class="fas fa-camera fa-4x"></i>
+                        <p>Waiting for image stream...</p>
+                    </div>
+                </div>
+                
+                <div class="image-info">
+                    <div class="info-item">
+                        <i class="fas fa-image"></i>
+                        <span>Resolution: <span id="image-resolution">-</span></span>
+                    </div>
+                    <div class="info-item">
+                        <i class="fas fa-database"></i>
+                        <span>Size: <span id="image-size">-</span></span>
+                    </div>
+                    <div class="info-item">
+                        <i class="fas fa-clock"></i>
+                        <span>FPS: <span id="fps-counter">0</span></span>
+                    </div>
+                </div>
+            </div>
+
+            <div class="controls">
+                <button id="refresh-btn" class="btn btn-primary">
+                    <i class="fas fa-sync-alt"></i> Refresh Image
+                </button>
+                <button id="fullscreen-btn" class="btn btn-secondary">
+                    <i class="fas fa-expand"></i> Fullscreen
+                </button>
+                <button id="capture-btn" class="btn btn-success">
+                    <i class="fas fa-camera"></i> Capture Snapshot
+                </button>
+                <a href="/api/gallery" target="_blank" class="btn btn-info">
+                    <i class="fas fa-images"></i> View Gallery
+                </a>
+            </div>
+
+            <div class="instructions">
+                <h3><i class="fas fa-info-circle"></i> Setup Instructions</h3>
+                <ol>
+                    <li>Ensure ESP32-CAM is powered and connected to Wi-Fi</li>
+                    <li>Check serial monitor for IP address</li>
+                    <li>Update server IP in ESP32 code if needed</li>
+                    <li>Select view mode above (Real-time recommended)</li>
+                </ol>
+            </div>
+        </main>
+
+        <footer>
+            <p>ESP32-CAM OV3660 System | <span id="server-time">-</span></p>
+            <p class="footer-note">
+                <i class="fas fa-microchip"></i> Using OV3660 sensor with AI-THINKER module
+            </p>
+        </footer>
+    </div>
+
+    <!-- Hidden canvas for image processing -->
+    <canvas id="image-canvas" style="display: none;"></canvas>
+
+    <script src="/socket.io/socket.io.js"></script>
+    <script src="app.js"></script>
+</body>
+</html> 
